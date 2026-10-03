@@ -1,0 +1,866 @@
+-- Language: Lua | Universal Executor | Steal an Egg
+-- Compat: Delta · Synapse X · KRNL · Fluxus · Hydrogen · Arceus X
+-- Steal cycle: Walk → Hold E → Detect game-teleport → Hold E at lake → Walk base
+
+-- ══════════════════════════════════════════
+-- [1] EXECUTOR COMPAT
+-- ══════════════════════════════════════════
+local function HttpRequest(data)
+    local fn =
+        (syn       and syn.request)      or
+        (http      and http.request)     or
+        (fluxus    and fluxus.request)   or
+        (request   and request)          or
+        (http_request and http_request)  or nil
+    if fn then pcall(fn, data) end
+end
+
+local _fireproximityprompt = fireproximityprompt or function(pp)
+    pcall(function() pp:InputHoldBegin() end)
+end
+local _firetouchinterest = firetouchinterest or function() end
+local _setreadonly       = setreadonly       or function() end
+local _getrawmetatable   = getrawmetatable   or function() return {} end
+
+-- Simulate holding E key — multi-method fallback
+local function HoldKey(keyCode, duration)
+    duration = duration or 1.2
+    -- Method 1: VirtualInputManager (works on most)
+    local ok1 = pcall(function()
+        local vim = game:GetService("VirtualInputManager")
+        vim:SendKeyEvent(true,  keyCode, false, game)
+        task.wait(duration)
+        vim:SendKeyEvent(false, keyCode, false, game)
+    end)
+    if ok1 then return end
+    -- Method 2: keypress/keyrelease (Synapse / KRNL)
+    local ok2 = pcall(function()
+        keypress(Enum.KeyCode.E.Value)
+        task.wait(duration)
+        keyrelease(Enum.KeyCode.E.Value)
+    end)
+end
+
+-- ══════════════════════════════════════════
+-- [2] SERVICES
+-- ══════════════════════════════════════════
+local Players            = game:GetService("Players")
+local PathfindingService = game:GetService("PathfindingService")
+local HttpService        = game:GetService("HttpService")
+local RS                 = game:GetService("ReplicatedStorage")
+local UIS                = game:GetService("UserInputService")
+local RunService         = game:GetService("RunService")
+
+local lp   = Players.LocalPlayer
+local char = lp.Character or lp.CharacterAdded:Wait()
+local hrp  = char:WaitForChild("HumanoidRootPart")
+local hum  = char:WaitForChild("Humanoid")
+
+local isMobile = UIS.TouchEnabled
+
+-- ══════════════════════════════════════════
+-- [3] CONFIG
+-- ══════════════════════════════════════════
+local Cfg = {
+    -- Feature toggles
+    AutoStealEggs  = false,
+    AutoFarm       = false,
+    AutoBoss       = false,
+
+    -- Pet filter
+    WhitelistedPets = {"Dragon", "Phoenix", "Legendary"},
+    BlacklistedPets = {"Common", "Uncommon"},
+
+    -- Positions (set via UI buttons)
+    BasePos        = Vector3.new(0, 0, 0),  -- your main base
+    LakePos        = Vector3.new(0, 0, 0),  -- lake center (reference only)
+
+    -- Steal settings
+    StealRadius        = 80,
+    HoldDuration       = 1.3,   -- seconds to hold E
+    TeleportThreshold  = 45,    -- studs jump = game teleported us
+    TeleportWaitMax    = 6,     -- seconds to wait for teleport
+    LakeHoldDelay      = 0.25,  -- delay before holding E at lake
+    BaseSet            = false,
+
+    -- Webhook
+    Webhook        = "https://discord.com/api/webhooks/YOUR_WEBHOOK_HERE",
+
+    -- Internal
+    _bossSearching = false,
+    _running       = true,
+    _cycleRunning  = false,
+}
+
+-- ══════════════════════════════════════════
+-- [4] WEBHOOK
+-- ══════════════════════════════════════════
+local function Hook(title, desc, color)
+    if not Cfg.Webhook or Cfg.Webhook:find("YOUR_WEBHOOK") then return end
+    task.spawn(function()
+        pcall(function()
+            HttpRequest({
+                Url    = Cfg.Webhook,
+                Method = "POST",
+                Headers = { ["Content-Type"] = "application/json" },
+                Body   = HttpService:JSONEncode({
+                    embeds = {{
+                        title       = title,
+                        description = desc,
+                        color       = color or 0x00FF00,
+                        timestamp   = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+                        footer      = { text = "StealEgg • " .. lp.Name }
+                    }}
+                })
+            })
+        end)
+    end)
+end
+
+-- ══════════════════════════════════════════
+-- [5] CHAR REFRESH
+-- ══════════════════════════════════════════
+local function RefreshChar()
+    char = lp.Character
+    if not char then return false end
+    hrp  = char:FindFirstChild("HumanoidRootPart")
+    hum  = char:FindFirstChild("Humanoid")
+    return hrp and hum
+end
+
+lp.CharacterAdded:Connect(function(c)
+    char = c
+    hrp  = c:WaitForChild("HumanoidRootPart", 10)
+    hum  = c:WaitForChild("Humanoid", 10)
+end)
+
+-- ══════════════════════════════════════════
+-- [6] PATHFINDING MOVEMENT (no tp, no speed)
+-- ══════════════════════════════════════════
+local function MoveTo(target, closeEnough)
+    if not RefreshChar() then return end
+    closeEnough = closeEnough or 4
+    if (hrp.Position - target).Magnitude < closeEnough then return end
+
+    local path = PathfindingService:CreatePath({
+        AgentHeight   = 5,
+        AgentRadius   = 2,
+        AgentCanJump  = true,
+        AgentCanClimb = true,
+        WaypointSpacing = 4,
+    })
+
+    local ok = pcall(function() path:ComputeAsync(hrp.Position, target) end)
+    if not ok or path.Status ~= Enum.PathStatus.Success then
+        hum:MoveTo(target)
+        hum.MoveToFinished:Wait(5)
+        return
+    end
+
+    for _, wp in ipairs(path:GetWaypoints()) do
+        if not Cfg._running then return end
+        if not RefreshChar() then return end
+        if wp.Action == Enum.PathWaypointAction.Jump then
+            hum.Jump = true
+            task.wait(0.15)
+        end
+        hum:MoveTo(wp.Position)
+        local reached = hum.MoveToFinished:Wait(3)
+        if not reached then
+            hum.Jump = true
+            task.wait(0.3)
+        end
+    end
+end
+
+-- ══════════════════════════════════════════
+-- [7] PET FILTER
+-- ══════════════════════════════════════════
+local function MatchList(name, list)
+    for _, v in ipairs(list) do
+        if name:lower():find(v:lower()) then return true end
+    end
+    return false
+end
+
+local function PetAllowed(name)
+    if MatchList(name, Cfg.BlacklistedPets) then return false end
+    if #Cfg.WhitelistedPets == 0 then return true end
+    return MatchList(name, Cfg.WhitelistedPets)
+end
+
+-- ══════════════════════════════════════════
+-- [8] EGG FINDER
+-- ══════════════════════════════════════════
+local EggKW = {"egg", "nest", "hatch", "spawn"}
+
+local function IsEgg(obj)
+    local n = obj.Name:lower()
+    for _, kw in ipairs(EggKW) do if n:find(kw) then return true end end
+    return false
+end
+
+local function ObjPos(obj)
+    if not obj or not obj.Parent then return nil end
+    if obj:IsA("Model") then
+        local ok, p = pcall(function() return obj:GetPivot().Position end)
+        return ok and p or nil
+    elseif obj:IsA("BasePart") then
+        return obj.Position
+    end
+end
+
+-- Gets nearest egg that passes pet filter
+local function GetTargetEgg(onlyWhitelisted)
+    if not RefreshChar() then return nil end
+    local best, bestD = nil, Cfg.StealRadius
+
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if not (obj:IsA("Model") or obj:IsA("BasePart")) then continue end
+        if not IsEgg(obj) then continue end
+
+        -- Skip own eggs
+        local ownerTag = obj:FindFirstChild("Owner") or obj:FindFirstChild("PlayerName")
+        if ownerTag and (ownerTag.Value == lp.Name or ownerTag.Value == lp.UserId) then
+            continue
+        end
+
+        -- Pet filter: check egg/pet name
+        local petName = obj.Name
+        -- Some games store pet type in a StringValue
+        local petTag = obj:FindFirstChild("PetType")
+            or obj:FindFirstChild("PetName")
+            or obj:FindFirstChild("EggType")
+        if petTag then petName = petTag.Value end
+
+        if onlyWhitelisted and #Cfg.WhitelistedPets > 0 then
+            if not PetAllowed(petName) then continue end
+        end
+
+        local pos = ObjPos(obj)
+        if not pos then continue end
+        local d = (hrp.Position - pos).Magnitude
+        if d < bestD then best = obj; bestD = d end
+    end
+
+    return best
+end
+
+-- ══════════════════════════════════════════
+-- [9] HOLD E ON EGG
+-- ══════════════════════════════════════════
+local StealRemotes = {
+    "StealEgg","Steal","PickupEgg","CollectEgg",
+    "TakeEgg","GrabEgg","EggSteal","Collect","Pickup","Interact",
+}
+
+local _remoteCache = {}
+local function FindRemote(name)
+    if _remoteCache[name] and _remoteCache[name].Parent then
+        return _remoteCache[name]
+    end
+    local r = workspace:FindFirstChild(name, true) or RS:FindFirstChild(name, true)
+    if r then _remoteCache[name] = r end
+    return r
+end
+
+local function FireE(eggObj)
+    -- Priority 1: ProximityPrompt (most reliable for hold-E games)
+    if eggObj then
+        local pp = eggObj:FindFirstChildWhichIsA("ProximityPrompt", true)
+        if pp then
+            pcall(function() _fireproximityprompt(pp) end)
+            task.wait(pp.HoldDuration and (pp.HoldDuration + 0.2) or Cfg.HoldDuration)
+            return true
+        end
+    end
+
+    -- Priority 2: Simulate key hold
+    HoldKey(Enum.KeyCode.E, Cfg.HoldDuration)
+
+    -- Priority 3: Remote fire
+    if eggObj then
+        for _, rName in ipairs(StealRemotes) do
+            local r = FindRemote(rName)
+            if r then
+                if r:IsA("RemoteEvent") then
+                    pcall(function() r:FireServer(eggObj) end)
+                elseif r:IsA("RemoteFunction") then
+                    pcall(function() r:InvokeServer(eggObj) end)
+                end
+                return true
+            end
+        end
+    end
+
+    return false
+end
+
+-- ══════════════════════════════════════════
+-- [10] DETECT GAME-INITIATED TELEPORT
+-- ══════════════════════════════════════════
+local function WaitForTeleport(timeout)
+    if not hrp then return false end
+    local startPos = hrp.Position
+    local elapsed  = 0
+
+    while elapsed < timeout do
+        task.wait(0.05)
+        elapsed = elapsed + 0.05
+        if not hrp or not hrp.Parent then return false end
+        if (hrp.Position - startPos).Magnitude > Cfg.TeleportThreshold then
+            return true, hrp.Position
+        end
+    end
+    return false, nil
+end
+
+-- ══════════════════════════════════════════
+-- [11] FULL STEAL CYCLE
+-- ══════════════════════════════════════════
+--[[
+  Cycle flow:
+  1. Find nearest whitelisted egg → walk to it (pathfind, no tp)
+  2. Stand next to egg → hold E (ProximityPrompt / key sim / remote)
+  3. Wait: did game teleport us? (position jump > threshold)
+     YES → we are at lake area
+       4a. Short delay → hold E again quickly
+       4b. Walk back to base
+     NO  → regular collect, walk back to base
+]]
+
+local function StealCycle()
+    if Cfg._cycleRunning then return end
+    Cfg._cycleRunning = true
+
+    -- Step 1: find target egg (whitelisted)
+    local egg = GetTargetEgg(true)
+    if not egg then
+        Cfg._cycleRunning = false
+        return
+    end
+
+    local eggPos = ObjPos(egg)
+    if not eggPos then
+        Cfg._cycleRunning = false
+        return
+    end
+
+    -- Step 2: walk to egg
+    MoveTo(eggPos, 5)
+
+    -- Make sure egg still exists
+    if not egg.Parent then
+        Cfg._cycleRunning = false
+        return
+    end
+
+    -- Step 3: hold E to steal
+    task.spawn(function() FireE(egg) end)
+
+    -- Step 4: wait for game teleport
+    local teleported, newPos = WaitForTeleport(Cfg.TeleportWaitMax)
+
+    if teleported then
+        -- We're at lake now
+        task.wait(Cfg.LakeHoldDelay)
+
+        -- Hold E quickly at lake position
+        local lakeEgg = GetTargetEgg(false)  -- any egg nearby at lake
+        FireE(lakeEgg)
+        task.wait(0.4)
+
+        Hook("🥚 Cycle Complete", "Stole egg → Lake → grabbed", 0xF1C40F)
+
+        -- Step 5: walk back to base
+        if Cfg.BaseSet then
+            MoveTo(Cfg.BasePos, 6)
+        end
+    else
+        -- No teleport: egg was collected normally or failed
+        Hook("🥚 Egg Grabbed", "Direct collect (no lake tp)", 0xF1C40F)
+        if Cfg.BaseSet then
+            MoveTo(Cfg.BasePos, 6)
+        end
+    end
+
+    Cfg._cycleRunning = false
+end
+
+-- ══════════════════════════════════════════
+-- [12] BOSS DR. CRAMBLE
+-- ══════════════════════════════════════════
+local BossKW = {"cramble","dr.cramble","drcramble","boss"}
+local AtkRemotes = {
+    "AttackBoss","DamageBoss","HitBoss","Attack",
+    "Damage","BossAttack","DealDamage","Strike",
+}
+
+local function FindBoss()
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("Model") or obj:IsA("BasePart") then
+            local n = obj.Name:lower()
+            for _, kw in ipairs(BossKW) do
+                if n:find(kw) then return obj end
+            end
+        end
+    end
+end
+
+local function FarmBoss()
+    if Cfg._bossSearching then return end
+    Cfg._bossSearching = true
+    Hook("👾 Boss Detected", "Dr. Cramble spotted — moving", 0xE74C3C)
+
+    local boss = FindBoss()
+    if not boss then
+        Hook("⚠️ Boss Not Found", "Could not locate", 0xF39C12)
+        Cfg._bossSearching = false
+        return
+    end
+
+    local function BPos()
+        return ObjPos(boss)
+    end
+
+    local bpos = BPos()
+    if bpos then MoveTo(bpos) end
+
+    local atkR
+    for _, rName in ipairs(AtkRemotes) do
+        local r = FindRemote(rName)
+        if r then atkR = r; break end
+    end
+
+    local deadline = tick() + 240
+    while Cfg.AutoBoss and Cfg._running and boss and boss.Parent and tick() < deadline do
+        local hpObj = boss:FindFirstChildWhichIsA("Humanoid", true)
+        if hpObj and hpObj.Health <= 0 then break end
+
+        local bp = BPos()
+        if bp and hrp and (hrp.Position - bp).Magnitude > 12 then
+            MoveTo(bp)
+        end
+
+        if atkR then
+            if atkR:IsA("RemoteEvent") then
+                pcall(function() atkR:FireServer(boss) end)
+            else
+                pcall(function() atkR:InvokeServer(boss) end)
+            end
+        end
+
+        local pp = boss:FindFirstChildWhichIsA("ProximityPrompt", true)
+        if pp then pcall(function() _fireproximityprompt(pp) end) end
+
+        task.wait(0.2)
+    end
+
+    Hook("✅ Boss Cleared", "Dr. Cramble defeated", 0x2ECC71)
+    Cfg._bossSearching = false
+end
+
+task.spawn(function()
+    while Cfg._running do
+        task.wait(60)
+        if Cfg.AutoBoss and not Cfg._bossSearching then
+            if FindBoss() then task.spawn(FarmBoss) end
+        end
+    end
+end)
+
+-- ══════════════════════════════════════════
+-- [13] MAIN LOOP
+-- ══════════════════════════════════════════
+task.spawn(function()
+    while Cfg._running do
+        task.wait(0.6)
+        if not (Cfg.AutoStealEggs or Cfg.AutoFarm) then continue end
+        if Cfg._cycleRunning then continue end
+        if not RefreshChar() then task.wait(1); continue end
+        pcall(StealCycle)
+    end
+end)
+
+-- ══════════════════════════════════════════
+-- [14] UI
+-- ══════════════════════════════════════════
+pcall(function()
+    local old = lp.PlayerGui:FindFirstChild("_SEggUI")
+    if old then old:Destroy() end
+end)
+pcall(function()
+    local old = game:GetService("CoreGui"):FindFirstChild("_SEggUI")
+    if old then old:Destroy() end
+end)
+
+local SG = Instance.new("ScreenGui")
+SG.Name           = "_SEggUI"
+SG.ResetOnSpawn   = false
+SG.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+SG.IgnoreGuiInset = true
+
+local function TryParent(target)
+    local ok = pcall(function() SG.Parent = target end)
+    return ok and SG.Parent ~= nil
+end
+if not TryParent(game:GetService("CoreGui")) then
+    TryParent(lp.PlayerGui)
+end
+
+local S = isMobile and 1.2 or 1.0
+local function Px(n) return math.floor(n * S) end
+
+-- Palette
+local C = {
+    bg      = Color3.fromRGB(11, 11, 17),
+    surface = Color3.fromRGB(19, 19, 29),
+    card    = Color3.fromRGB(27, 27, 40),
+    accent  = Color3.fromRGB(255, 200, 50),
+    green   = Color3.fromRGB(80, 215, 120),
+    red     = Color3.fromRGB(215, 80, 80),
+    blue    = Color3.fromRGB(80, 150, 255),
+    text    = Color3.fromRGB(225, 225, 225),
+    sub     = Color3.fromRGB(130, 130, 150),
+    off     = Color3.fromRGB(48, 48, 62),
+}
+
+local function Corner(p, r)
+    local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, r or 8); c.Parent = p
+end
+local function Pad(p, l, r, t, b)
+    local u = Instance.new("UIPadding")
+    u.PaddingLeft = UDim.new(0, l); u.PaddingRight = UDim.new(0, r)
+    u.PaddingTop  = UDim.new(0, t); u.PaddingBottom = UDim.new(0, b)
+    u.Parent = p
+end
+local function Stroke(p, col, th)
+    local s = Instance.new("UIStroke"); s.Color = col or C.accent; s.Thickness = th or 1; s.Parent = p
+end
+local function Lbl(parent, props)
+    local l = Instance.new("TextLabel")
+    for k, v in pairs(props) do l[k] = v end
+    l.BackgroundTransparency = 1; l.Parent = parent; return l
+end
+
+-- Main window
+local WW, WH = Px(370), Px(580)
+local Win = Instance.new("Frame")
+Win.Size             = UDim2.new(0, WW, 0, WH)
+Win.Position         = UDim2.new(0.5, -WW/2, 0.5, -WH/2)
+Win.BackgroundColor3 = C.bg
+Win.BorderSizePixel  = 0
+Win.Active           = true
+Win.Draggable        = true
+Win.ClipsDescendants = true
+Win.Parent           = SG
+Corner(Win, 12)
+Stroke(Win, C.accent, 1.5)
+
+-- Top bar
+local TopBar = Instance.new("Frame")
+TopBar.Size             = UDim2.new(1, 0, 0, Px(46))
+TopBar.BackgroundColor3 = C.surface
+TopBar.BorderSizePixel  = 0
+TopBar.Parent           = Win
+
+local TBFix = Instance.new("Frame")
+TBFix.Size             = UDim2.new(1, 0, 0, 10)
+TBFix.Position         = UDim2.new(0, 0, 1, -10)
+TBFix.BackgroundColor3 = C.surface
+TBFix.BorderSizePixel  = 0
+TBFix.Parent           = TopBar
+
+local ALine = Instance.new("Frame")
+ALine.Size             = UDim2.new(1, 0, 0, 3)
+ALine.BackgroundColor3 = C.accent
+ALine.BorderSizePixel  = 0
+ALine.Parent           = Win
+
+Lbl(TopBar, {
+    Size = UDim2.new(1, -Px(80), 1, 0),
+    Position = UDim2.new(0, Px(14), 0, 0),
+    Text = "🥚  Steal an Egg  |  v2",
+    TextColor3 = C.accent, TextSize = Px(14),
+    Font = Enum.Font.GothamBold,
+    TextXAlignment = Enum.TextXAlignment.Left,
+})
+
+local HideBtn = Instance.new("TextButton")
+HideBtn.Size = UDim2.new(0, Px(34), 0, Px(24))
+HideBtn.Position = UDim2.new(1, -Px(44), 0.5, -Px(12))
+HideBtn.BackgroundColor3 = C.off
+HideBtn.Text = "—"; HideBtn.TextColor3 = C.text
+HideBtn.TextSize = Px(14); HideBtn.Font = Enum.Font.GothamBold
+HideBtn.BorderSizePixel = 0; HideBtn.Parent = TopBar
+Corner(HideBtn, 6)
+
+-- Scroll
+local Scroll = Instance.new("ScrollingFrame")
+Scroll.Size = UDim2.new(1, 0, 1, -Px(50))
+Scroll.Position = UDim2.new(0, 0, 0, Px(50))
+Scroll.BackgroundTransparency = 1
+Scroll.BorderSizePixel = 0
+Scroll.ScrollBarThickness = isMobile and Px(5) or 3
+Scroll.ScrollBarImageColor3 = C.accent
+Scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+Scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+Scroll.ElasticBehavior = Enum.ElasticBehavior.Always
+Scroll.Parent = Win
+Pad(Scroll, Px(10), Px(10), Px(8), Px(10))
+
+local LL = Instance.new("UIListLayout")
+LL.Padding = UDim.new(0, Px(7))
+LL.SortOrder = Enum.SortOrder.LayoutOrder
+LL.Parent = Scroll
+
+-- ── Helpers ──
+local function Section(text)
+    local f = Instance.new("Frame", Scroll)
+    f.Size = UDim2.new(1, 0, 0, Px(28))
+    f.BackgroundTransparency = 1
+    Lbl(f, {
+        Size = UDim2.new(1, 0, 1, 0),
+        Text = text, TextColor3 = C.accent,
+        TextSize = Px(11), Font = Enum.Font.GothamBold,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    })
+end
+
+local function Toggle(label, icon, cfgKey, cb)
+    local row = Instance.new("Frame", Scroll)
+    row.Size = UDim2.new(1, 0, 0, Px(46))
+    row.BackgroundColor3 = C.card
+    row.BorderSizePixel = 0
+    Corner(row, 8)
+
+    Lbl(row, {
+        Size = UDim2.new(0, Px(30), 1, 0), Position = UDim2.new(0, Px(8), 0, 0),
+        Text = icon, TextSize = Px(18), Font = Enum.Font.GothamBold,
+        TextXAlignment = Enum.TextXAlignment.Center,
+    })
+    Lbl(row, {
+        Size = UDim2..new(1, -Px(98), 1, 0), Position = UDim2.new(0, Px(42), 0, 0),
+        Text = label, TextColor3 = C.text, TextSize = Px(13),
+        Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left,
+    })
+
+    local pill = Instance.new("TextButton", row)
+    pill.Size = UDim2.new(0, Px(54), 0, Px(26))
+    pill.Position = UDim2.new(1, -Px(62), 0.5, -Px(13))
+    pill.BorderSizePixel = 0
+    pill.Font = Enum.Font.GothamBold
+    pill.TextSize = Px(11)
+    Corner(pill, Px(13))
+
+    local function Refresh()
+        local on = Cfg[cfgKey]
+        pill.BackgroundColor3 = on and C.accent or C.off
+        pill.TextColor3       = on and C.bg or C.sub
+        pill.Text             = on and " ON " or " OFF "
+    end
+    Refresh()
+
+    pill.MouseButton1Click:Connect(function()
+        Cfg[cfgKey] = not Cfg[cfgKey]
+        Refresh()
+        if cb then cb(Cfg[cfgKey]) end
+    end)
+end
+
+local function TextInput(label, default, ph, onDone)
+    local row = Instance.new("Frame", Scroll)
+    row.Size = UDim2.new(1, 0, 0, Px(65))
+    row.BackgroundColor3 = C.card
+    row.BorderSizePixel = 0
+    Corner(row, 8)
+    Lbl(row, {
+        Size = UDim2.new(1, -Px(12), 0, Px(22)),
+        Position = UDim2.new(0, Px(10), 0, Px(5)),
+        Text = label, TextColor3 = C.sub, TextSize = Px(11),
+        Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left,
+    })
+    local box = Instance.new("TextBox", row)
+    box.Size = UDim2.new(1, -Px(20), 0, Px(30))
+    box.Position = UDim2.new(0, Px(10), 0, Px(28))
+    box.BackgroundColor3 = C.surface
+    box.Text = default or ""; box.PlaceholderText = ph or ""
+    box.PlaceholderColor3 = C.sub; box.TextColor3 = C.accent
+    box.TextSize = Px(12); box.Font = Enum.Font.Code
+    box.BorderSizePixel = 0; box.ClearTextOnFocus = false
+    box.TextXAlignment = Enum.TextXAlignment.Left
+    Corner(box, 6); Pad(box, Px(8), Px(8), 0, 0); Stroke(box, C.off, 1)
+    box.FocusLost:Connect(function() if onDone then onDone(box.Text) end end)
+    return box
+end
+
+local function PetList(isWhite)
+    local key   = isWhite and "WhitelistedPets" or "BlacklistedPets"
+    local color = isWhite and C.green or C.red
+    local label = isWhite and "✅  Whitelist Pets (comma sep)" or "❌  Blacklist Pets (comma sep)"
+    local row = Instance.new("Frame", Scroll)
+    row.Size = UDim2.new(1, 0, 0, Px(82))
+    row.BackgroundColor3 = C.card; row.BorderSizePixel = 0
+    Corner(row, 8)
+    Lbl(row, {
+        Size = UDim2.new(1, -Px(12), 0, Px(22)),
+        Position = UDim2.new(0, Px(10), 0, Px(5)),
+        Text = label, TextColor3 = color, TextSize = Px(11),
+        Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left,
+    })
+    local box = Instance.new("TextBox", row)
+    box.Size = UDim2.new(1, -Px(20), 0, Px(48))
+    box.Position = UDim2.new(0, Px(10), 0, Px(28))
+    box.BackgroundColor3 = C.surface; box.Text = table.concat(Cfg[key], ", ")
+    box.TextColor3 = color; box.PlaceholderColor3 = C.sub
+    box.TextSize = Px(11); box.Font = Enum.Font.Gotham
+    box.BorderSizePixel = 0; box.MultiLine = true; box.TextWrapped = true
+    box.ClearTextOnFocus = false
+    box.TextXAlignment = Enum.TextXAlignment.Left
+    box.TextYAlignment = Enum.TextYAlignment.Top
+    Corner(box, 6); Pad(box, Px(6), Px(6), Px(4), Px(4)); Stroke(box, C.off, 1)
+    box.FocusLost:Connect(function()
+        local out = {}
+        for part in box.Text:gmatch("[^,]+") do
+            local s = part:match("^%s*(.-)%s*$")
+            if s ~= "" then table.insert(out, s) end
+        end
+        Cfg[key] = out
+    end)
+end
+
+-- ── Set Position button ──────────────────
+local function PosBtn(label, icon, color, onClick)
+    local row = Instance.new("Frame", Scroll)
+    row.Size = UDim2.new(1, 0, 0, Px(46))
+    row.BackgroundColor3 = C.card; row.BorderSizePixel = 0
+    Corner(row, 8)
+
+    Lbl(row, {
+        Size = UDim2.new(0, Px(28), 1, 0), Position = UDim2.new(0, Px(10), 0, 0),
+        Text = icon, TextSize = Px(18), Font = Enum.Font.GothamBold,
+        TextXAlignment = Enum.TextXAlignment.Center,
+    })
+
+    local statusLbl = Lbl(row, {
+        Size = UDim2.new(1, -Px(170), 1, 0),
+        Position = UDim2.new(0, Px(42), 0, 0),
+        Text = label, TextColor3 = C.text, TextSize = Px(12),
+        Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left,
+    })
+
+    local btn = Instance.new("TextButton", row)
+    btn.Size = UDim2.new(0, Px(90), 0, Px(28))
+    btn.Position = UDim2.new(1, -Px(98), 0.5, -Px(14))
+    btn.BackgroundColor3 = color or C.blue
+    btn.Text = "Set Here"; btn.TextColor3 = C.bg
+    btn.TextSize = Px(11); btn.Font = Enum.Font.GothamBold
+    btn.BorderSizePixel = 0
+    Corner(btn, 7)
+
+    btn.MouseButton1Click:Connect(function()
+        if onClick then onClick(statusLbl, btn) end
+    end)
+    return statusLbl
+end
+
+-- ── Number input ──────────────────────────
+local function NumInput(label, default, min, max, onDone)
+    local box = TextInput(label, tostring(default), tostring(default), function(v)
+        local n = tonumber(v)
+        if n then
+            if min then n = math.max(min, n) end
+            if max then n = math.min(max, n) end
+            if onDone then onDone(n) end
+        end
+    end)
+    return box
+end
+
+-- ══════════════════════════════════════════
+-- [15] POPULATE UI
+-- ══════════════════════════════════════════
+Section("  🥚  AUTO STEAL EGGS")
+Toggle("Auto Steal Eggs (Cycle)", "🥚", "AutoStealEggs", function(v)
+    Hook("🥚 Auto Steal", v and "**Cycle started**" or "Stopped", v and 0x2ECC71 or 0xE74C3C)
+end)
+Toggle("Auto Farm (no filter)",   "🌾", "AutoFarm", nil)
+
+Section("  📍  POSITIONS")
+PosBtn("Base Position", "🏠", C.green, function(lbl, btn)
+    if not RefreshChar() then return end
+    Cfg.BasePos = hrp.Position
+    Cfg.BaseSet = true
+    lbl.Text = "🏠 Base set!"
+    lbl.TextColor3 = C.green
+    btn.Text = "✓ Set"
+    btn.BackgroundColor3 = C.green
+    Hook("📍 Base Set", "X:" .. math.floor(Cfg.BasePos.X) ..
+        " Z:" .. math.floor(Cfg.BasePos.Z), 0x3498DB)
+end)
+
+PosBtn("Lake Position (ref)", "💧", C.blue, function(lbl, btn)
+    if not RefreshChar() then return end
+    Cfg.LakePos = hrp.Position
+    lbl.Text = "💧 Lake set!"
+    lbl.TextColor3 = C.blue
+    btn.Text = "✓ Set"
+    btn.BackgroundColor3 = C.blue
+end)
+
+Section("  ⚙️  STEAL SETTINGS")
+NumInput("Hold E Duration (sec)", Cfg.HoldDuration, 0.5, 5, function(v)
+    Cfg.HoldDuration = v
+end)
+NumInput("Teleport Detect Threshold (studs)", Cfg.TeleportThreshold, 20, 200, function(v)
+    Cfg.TeleportThreshold = v
+end)
+NumInput("Lake Hold Delay (sec)", Cfg.LakeHoldDelay, 0.1, 2, function(v)
+    Cfg.LakeHoldDelay = v
+end)
+NumInput("Steal Radius (studs)", Cfg.StealRadius, 10, 300, function(v)
+    Cfg.StealRadius = v
+end)
+
+Section("  👾  BOSS — DR. CRAMBLE")
+Toggle("Auto Farm Dr. Cramble", "💀", "AutoBoss", function(v)
+    Hook("👾 Boss Farm", v and "Hunt **started**" or "Stopped", v and 0x9B59B6 or 0xE74C3C)
+    if v then task.spawn(function() task.wait(1); if FindBoss() then FarmBoss() end end) end
+end)
+
+Section("  🐾  PET FILTER")
+PetList(true)
+PetList(false)
+
+Section("  📡  WEBHOOK")
+TextInput("Discord Webhook URL", Cfg.Webhook, "https://discord.com/api/webhooks/...", function(v)
+    Cfg.Webhook = v
+end)
+
+-- ══════════════════════════════════════════
+-- [16] HIDE / SHOW
+-- ══════════════════════════════════════════
+local ShowBtn = Instance.new("TextButton")
+ShowBtn.Size = UDim2.new(0, Px(140), 0, Px(36))
+ShowBtn.Position = UDim2.new(0, Px(10), 0, Px(64))
+ShowBtn.BackgroundColor3 = C.accent
+ShowBtn.Text = "🥚  AutoFarm"
+ShowBtn.TextColor3 = C.bg; ShowBtn.TextSize = Px(13)
+ShowBtn.Font = Enum.Font.GothamBold; ShowBtn.BorderSizePixel = 0
+ShowBtn.Visible = false; ShowBtn.Parent = SG
+Corner(ShowBtn, 10); Stroke(ShowBtn, Color3.fromRGB(255, 230, 100), 1)
+
+HideBtn.MouseButton1Click:Connect(function()
+    Win.Visible = false; ShowBtn.Visible = true
+end)
+ShowBtn.MouseButton1Click:Connect(function()
+    Win.Visible = true; ShowBtn.Visible = false
+end)
+
+-- ══════════════════════════════════════════
+-- [17] STARTUP
+-- ══════════════════════════════════════════
+Hook("🚀 Loaded",
+    "**Steal an Egg v2**\n`" .. lp.Name .. "` | " .. (isMobile and "📱 Mobile" or "💻 Desktop"),
+    0x3498DB)
+print("[StealEgg v2] Ready")
