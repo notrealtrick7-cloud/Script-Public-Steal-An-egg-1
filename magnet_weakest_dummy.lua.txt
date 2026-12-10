@@ -1,0 +1,287 @@
+-- MAGNET SCRIPT (Weakest Dummy build)
+-- written by sennsi
+-- front dash cancel by lanzintherandom
+-- magnet by sxlitude1
+-- Dummy targeting rewrite: only models named CONFIG.TARGET_NAME are targeted.
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local TweenService = game:GetService("TweenService")
+
+------------------------------------------------
+-- CONFIG
+------------------------------------------------
+local CONFIG = {
+    TARGET_NAME = "Weakest Dummy", -- exact model name
+    INCLUDE_PLAYERS = true,        -- true = also target other players
+    TP_HEIGHT = 2,                 -- studs above target
+    PULL_DURATION = 0.5,
+    PULL_STRENGTH = 50,
+    SMOOTHNESS = 0.65,
+    CACHE_INTERVAL = 1,            -- seconds between background workspace scans
+    DEBUG = true,                  -- prints what happens on each trigger
+}
+
+------------------------------------------------
+-- RE-EXECUTE CLEANUP
+------------------------------------------------
+if _G.__MagnetCleanup then
+    pcall(_G.__MagnetCleanup)
+end
+
+local connections = {}
+local function track(conn)
+    table.insert(connections, conn)
+    return conn
+end
+
+local player = Players.LocalPlayer
+local character = player.Character or player.CharacterAdded:Wait()
+local rootPart = character:WaitForChild("HumanoidRootPart")
+
+local pullConnection = nil
+local dashVelocity = nil
+local dashAddedConn = nil
+local npcList = {}
+local lastNpcUpdate = 0
+
+local function log(...)
+    if CONFIG.DEBUG then
+        print("[Magnet]", ...)
+    end
+end
+
+------------------------------------------------
+-- SETUP CHARACTER + DASH DETECTION
+------------------------------------------------
+local function setupCharacter(newChar)
+    character = newChar
+    rootPart = newChar:WaitForChild("HumanoidRootPart")
+    dashVelocity = nil
+
+    if dashAddedConn then dashAddedConn:Disconnect() end
+    dashAddedConn = rootPart.ChildAdded:Connect(function(child)
+        if child:IsA("BodyVelocity") or child:IsA("LinearVelocity") then
+            dashVelocity = child
+        end
+    end)
+end
+
+setupCharacter(character)
+track(player.CharacterAdded:Connect(setupCharacter))
+
+------------------------------------------------
+-- DUMMY CACHE
+------------------------------------------------
+local function getTargetRoot(model)
+    local hum = model:FindFirstChildWhichIsA("Humanoid")
+    if hum and hum.Health <= 0 then return nil end
+    return model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+end
+
+local function updateNpcCache()
+    local list = {}
+    for _, inst in ipairs(Workspace:GetDescendants()) do
+        if inst.Name == CONFIG.TARGET_NAME and inst:IsA("Model") and inst ~= character then
+            local r = getTargetRoot(inst)
+            if r then table.insert(list, r) end
+        end
+    end
+    npcList = list
+    lastNpcUpdate = tick()
+end
+
+track(RunService.Heartbeat:Connect(function()
+    if tick() - lastNpcUpdate > CONFIG.CACHE_INTERVAL then
+        updateNpcCache()
+    end
+end))
+
+------------------------------------------------
+-- GET CLOSEST TARGET
+------------------------------------------------
+local function getClosestTarget()
+    if not rootPart or not rootPart.Parent then return nil end
+
+    local closestRoot = nil
+    local shortestDistance = math.huge
+    local myPos = rootPart.Position
+
+    if CONFIG.INCLUDE_PLAYERS then
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= player and plr.Character then
+                local root = getTargetRoot(plr.Character)
+                if root then
+                    local dist = (myPos - root.Position).Magnitude
+                    if dist < shortestDistance and dist > 0.1 then
+                        shortestDistance = dist
+                        closestRoot = root
+                    end
+                end
+            end
+        end
+    end
+
+    for _, npcRoot in ipairs(npcList) do
+        if npcRoot and npcRoot.Parent then
+            local dist = (myPos - npcRoot.Position).Magnitude
+            if dist < shortestDistance and dist > 0.1 then
+                shortestDistance = dist
+                closestRoot = npcRoot
+            end
+        end
+    end
+
+    return closestRoot
+end
+
+------------------------------------------------
+-- MAGNET PULL
+------------------------------------------------
+local function startMagnetPull()
+    if pullConnection then pullConnection:Disconnect() end
+
+    local startTime = tick()
+
+    pullConnection = RunService.Heartbeat:Connect(function()
+        if tick() - startTime >= CONFIG.PULL_DURATION or not rootPart or not rootPart.Parent then
+            if pullConnection then
+                pullConnection:Disconnect()
+                pullConnection = nil
+            end
+            return
+        end
+
+        local targetRoot = getClosestTarget()
+        if not targetRoot then return end
+
+        local currentPos = rootPart.Position
+        local targetHorizontal = Vector3.new(targetRoot.Position.X, currentPos.Y, targetRoot.Position.Z)
+        local direction = targetHorizontal - currentPos
+        local distance = direction.Magnitude
+
+        if distance > 1 then
+            local desiredVel = direction.Unit * CONFIG.PULL_STRENGTH
+            local currentVel = rootPart.AssemblyLinearVelocity
+            local newVel = currentVel:Lerp(desiredVel, CONFIG.SMOOTHNESS)
+
+            rootPart.AssemblyLinearVelocity = Vector3.new(
+                newVel.X * 0.85,
+                currentVel.Y,
+                newVel.Z * 0.85
+            )
+        end
+    end)
+end
+
+------------------------------------------------
+-- CORE ACTION LOGIC (MERGED)
+------------------------------------------------
+local function executeCombinedActions()
+    if not rootPart or not rootPart.Parent then return end
+
+    -- Fresh scan on every trigger so a respawned dummy is never missed.
+    updateNpcCache()
+
+    -- Action E: teleport above the dummy + pull
+    local targetRoot = getClosestTarget()
+    if targetRoot then
+        local p = targetRoot.Position
+        rootPart.CFrame = CFrame.new(p.X, p.Y + CONFIG.TP_HEIGHT, p.Z)
+        startMagnetPull()
+        log("teleported to", targetRoot:GetFullName())
+    else
+        log("no target named '" .. CONFIG.TARGET_NAME .. "' found (cache size " .. #npcList .. ")")
+    end
+
+    -- Action Q: dash cancel
+    if dashVelocity and dashVelocity.Parent then
+        dashVelocity:Destroy()
+    end
+    dashVelocity = nil
+    -- Also catch velocity objects that were added before the listener existed.
+    for _, child in ipairs(rootPart:GetChildren()) do
+        if child:IsA("BodyVelocity") or child:IsA("LinearVelocity") then
+            child:Destroy()
+        end
+    end
+
+    local vel = rootPart.AssemblyLinearVelocity
+    rootPart.AssemblyLinearVelocity = Vector3.new(0, vel.Y, 0)
+end
+
+------------------------------------------------
+-- INPUT HANDLING (PC / KEYBOARD)
+------------------------------------------------
+-- gameProcessed is intentionally not used: the game's own skill/dash binding
+-- on E/Q marks the input as processed. Only chat/text boxes are excluded.
+track(UserInputService.InputBegan:Connect(function(input)
+    if UserInputService:GetFocusedTextBox() then return end
+    if input.KeyCode == Enum.KeyCode.E or input.KeyCode == Enum.KeyCode.Q then
+        executeCombinedActions()
+    end
+end))
+
+------------------------------------------------
+-- UI BUTTON (MOBILE / PC)
+------------------------------------------------
+local playerGui = player:WaitForChild("PlayerGui")
+
+local oldGui = playerGui:FindFirstChild("CombinedActionGui")
+if oldGui then oldGui:Destroy() end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "CombinedActionGui"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = playerGui
+
+local actionButton = Instance.new("TextButton")
+actionButton.Name = "ActionButton"
+actionButton.Size = UDim2.new(0, 70, 0, 70)
+actionButton.Position = UDim2.new(0.85, -35, 0.6, -35)
+actionButton.AnchorPoint = Vector2.new(0.5, 0.5)
+actionButton.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+actionButton.Text = "TP/Q"
+actionButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+actionButton.TextSize = 18
+actionButton.Font = Enum.Font.GothamBold
+actionButton.Parent = screenGui
+
+local uiCorner = Instance.new("UICorner")
+uiCorner.CornerRadius = UDim.new(1, 0)
+uiCorner.Parent = actionButton
+
+local uiStroke = Instance.new("UIStroke")
+uiStroke.Color = Color3.fromRGB(255, 255, 255)
+uiStroke.Transparency = 0.5
+uiStroke.Thickness = 2
+uiStroke.Parent = actionButton
+
+local tweenInfo = TweenInfo.new(0.1, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local shrink = TweenService:Create(actionButton, tweenInfo, { Size = UDim2.new(0, 60, 0, 60) })
+local grow = TweenService:Create(actionButton, tweenInfo, { Size = UDim2.new(0, 70, 0, 70) })
+track(shrink.Completed:Connect(function()
+    grow:Play()
+end))
+
+track(actionButton.MouseButton1Click:Connect(function()
+    executeCombinedActions()
+    shrink:Play()
+end))
+
+------------------------------------------------
+-- CLEANUP HOOK (for re-execution)
+------------------------------------------------
+_G.__MagnetCleanup = function()
+    for _, c in ipairs(connections) do
+        pcall(function() c:Disconnect() end)
+    end
+    if pullConnection then pullConnection:Disconnect() end
+    if dashAddedConn then dashAddedConn:Disconnect() end
+    if screenGui then screenGui:Destroy() end
+end
+
+updateNpcCache()
+log("loaded, dummies found:", #npcList)
